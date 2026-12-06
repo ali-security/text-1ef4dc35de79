@@ -168,6 +168,9 @@ var enforceTestCases = []struct {
 		{"\uFB00", "ff", nil}, // because of NFKC
 		{"שa", "שa", nil},     // no bidi rule
 		{"동일조건변경허락", "동일조건변경허락", nil},
+		// NFKC expands U+FDFA from 3 to 33 bytes, so the next round of the
+		// additional mapping rule gets a destination buffer that is too short.
+		{"\uFDFA", "صلى الله عليه وسلم", nil},
 	}},
 	{"OpaqueString", OpaqueString, []testCase{
 		{"  Swan  of   Avon   ", "  Swan  of   Avon   ", nil},
