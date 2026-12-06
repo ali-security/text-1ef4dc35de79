@@ -38,6 +38,35 @@ func TestIterNext(t *testing.T) {
 	})
 }
 
+// TestIterInvalidUTF8 checks that Iter keeps making progress on an incomplete
+// UTF-8 sequence followed by a non-starter, instead of looping forever.
+func TestIterInvalidUTF8(t *testing.T) {
+	for _, s := range []string{
+		"\xf3\xcc\x80",
+		"a\xf3\xcc\x80",
+	} {
+		for f := NFC; f <= NFKD; f++ {
+			for _, init := range []func(i *Iter){
+				func(i *Iter) { i.InitString(f, s) },
+				func(i *Iter) { i.Init(f, []byte(s)) },
+			} {
+				i := Iter{}
+				init(&i)
+				acc := []byte{}
+				for n := 0; !i.Done(); n++ {
+					if n > 4*len(s) {
+						t.Fatalf("%s: %+q: Iter did not terminate", fstr[f], s)
+					}
+					acc = append(acc, i.Next()...)
+				}
+				if string(acc) != s {
+					t.Errorf("%s: %+q: was %+q; want %+q", fstr[f], s, acc, s)
+				}
+			}
+		}
+	}
+}
+
 type SegmentTest struct {
 	in  string
 	out []string
