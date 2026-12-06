@@ -1,0 +1,140 @@
+# Authored for the sealed build: upstream golang.org/x/text has no GitHub
+# Actions CI (it is tested on the Go project's LUCI builders with `go test ./...`).
+# This workflow builds the module zip and runs the module's full test suite.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test names to run instead of the full suite"
+        required: false
+        default: ""
+
+# Dependencies resolve from the default proxy.golang.org: every module the
+# build needs is pinned in go.sum (and the zip helper pins x/mod v0.17.0, the
+# version go.sum records), so resolution is already frozen to release time.
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Package module zip
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          helper="$RUNNER_TEMP/zipper"
+          tree="$RUNNER_TEMP/modtree"
+          mkdir -p "$helper" "$tree" "$GITHUB_WORKSPACE/../build_output"
+          cat > "$helper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          (cd "$helper" && go mod init example.com/zipper && go get golang.org/x/mod@v0.17.0)
+          # Pack from a copy of the tree without this build-only workflow, so
+          # the zip keeps the public module's exact member set.
+          rsync -a --exclude .git ./ "$tree/"
+          rm -f "$tree/.github/workflows/seal-build.yml"
+          if [ -z "$(ls -A "$tree/.github/workflows")" ]; then rmdir "$tree/.github/workflows"; fi
+          if [ -z "$(ls -A "$tree/.github")" ]; then rmdir "$tree/.github"; fi
+          mkdir -p "$RUNNER_TEMP/build_output"
+          (cd "$helper" && go run . golang.org/x/text v0.23.0 "$tree" "$RUNNER_TEMP/build_output/v0.23.0.zip")
+          unzip -l "$RUNNER_TEMP/build_output/v0.23.0.zip" | tail -1
+
+      - name: Build
+        shell: bash
+        run: go build ./...
+
+      # The Unicode/CLDR conformance tests (unicode/norm, bidi, idna, width,
+      # runenames, number, currency, date, ...) skip unless a local data mirror
+      # exists at <module root>/DATA/README (internal/gen.IsLocal). Create it so
+      # they run; internal/gen downloads the pinned-version files
+      # (Unicode 15.0.0, CLDR 32) from unicode.org into DATA/ on first use.
+      # Restored only after the module zip is packed, so DATA/ never ships.
+      - name: Cache Unicode test data
+        uses: actions/cache@v4
+        with:
+          path: DATA
+          key: unicode-data-${{ runner.os }}-ucd15.0.0-cldr32-v1
+
+      - name: Test
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          mkdir -p DATA
+          [ -f DATA/README ] || echo "local Unicode data mirror for the long tests" > DATA/README
+          J="$RUNNER_TEMP/test.json"
+          if [ -n "$TEST_FILTER" ]; then
+            go test -json -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... | tee "$J" | jq -rj 'select(.Action=="output") | .Output'
+            for t in $TEST_FILTER; do
+              jq -e --arg t "$t" 'select(.Action=="run" and .Test != null and (.Test == $t or (.Test | startswith($t + "/"))))' "$J" > /dev/null || { echo "selected test $t did not run"; exit 1; }
+            done
+          else
+            go test -json ./... | tee "$J" | jq -rj 'select(.Action=="output") | .Output'
+          fi
+          echo
+          echo "===== SKIPPED TESTS (package test: reason) ====="
+          jq -rs '
+            reduce .[] as $e ({};
+              if $e.Test == null then .
+              elif $e.Action == "output" then
+                ($e.Output | gsub("^\\s+|\\s+$"; "")) as $o
+                | if ($o == "" or ($o | test("^(=== |--- )"))) then .
+                  else .[$e.Package + " " + $e.Test].out += [$o] end
+              elif $e.Action == "skip" then .[$e.Package + " " + $e.Test].skip = true
+              else . end)
+            | to_entries[] | select(.value.skip)
+            | "\(.key): \((.value.out // ["no message (t.SkipNow)"]) | join(" ") | .[0:220])"' "$J"
+          echo "Note: feature/plural TestSelect/<error case> subtests call t.SkipNow() by design once the expected error was returned (message_test.go:173)."
+          echo "===== PACKAGE RESULTS ====="
+          jq -r 'select(.Test == null and (.Action == "pass" or .Action == "fail" or .Action == "skip")) | "\(.Action) \(.Package)"' "$J" | awk '{print $1}' | sort | uniq -c
+          jq -rs '
+            [ .[] | select(.Test != null) ] as $t
+            | "TEST SUMMARY: \([$t[] | select(.Action=="pass" and (.Test|contains("/")|not))] | length) top-level tests passed, \([$t[] | select(.Action=="pass")] | length) tests+subtests passed, \([$t[] | select(.Action=="fail")] | length) failed, \([$t[] | select(.Action=="skip")] | length) skipped"' "$J"
+
+      - name: Upload module zip
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/build_output/v0.23.0.zip
+          if-no-files-found: error
